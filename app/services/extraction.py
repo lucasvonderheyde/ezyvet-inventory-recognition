@@ -1,6 +1,9 @@
 import hashlib
 import json
+import os
 import re
+import urllib.error
+import urllib.request
 from abc import ABC, abstractmethod
 from pathlib import Path
 
@@ -18,16 +21,12 @@ class ExtractionProvider(ABC):
 class MockExtractionProvider(ExtractionProvider):
     def extract(self, pdf_path: str) -> dict:
         path = Path(pdf_path)
-        text = self._extract_text(path)
-        ocr_used = False
+        embedded_text = self._normalize_text(self._extract_text(path))
+        ocr_text = self._normalize_text(WindowsOcrService().extract_text_from_pdf(str(path)))
+        text = self._merge_text_sources(embedded_text, ocr_text)
+        ocr_used = bool(ocr_text)
         filename = path.stem.lower()
-        cleaned_text = self._normalize_text(text)
-
-        if not cleaned_text:
-            cleaned_text = self._normalize_text(WindowsOcrService().extract_text_from_pdf(str(path)))
-            ocr_used = bool(cleaned_text)
-
-        if not cleaned_text:
+        if not text:
             return {
                 "vendor_name": None,
                 "document_type": "unknown",
@@ -38,27 +37,41 @@ class MockExtractionProvider(ExtractionProvider):
                 "mock_mode": True,
                 "warnings": [
                     "No readable text was found in the PDF.",
-                    "This scan appears to be image-only, so extraction needs OCR or a searchable PDF export.",
+                    "Try rescanning at 300 DPI or higher and ensure pages are flat and high contrast.",
                 ],
                 "ocr_used": False,
             }
 
-        vendor = self._pick_vendor(cleaned_text, filename)
-        document_type = self._pick_document_type(cleaned_text, filename)
-        document_number = self._pick_document_number(cleaned_text, path.stem)
-        document_date = self._pick_date(cleaned_text)
-        line_items = self._build_line_items(cleaned_text)
+        vendor = self._pick_vendor(text, filename)
+        document_type, type_confidence = self._pick_document_type(text, filename)
+        document_number = self._pick_document_number(text, path.stem)
+        document_date = self._pick_date(text)
+        batch_number = self._pick_batch_number(text)
+        line_items = self._build_line_items(text)
+        extraction_confidence = self._compute_extraction_confidence(
+            type_confidence=type_confidence,
+            vendor_name=vendor,
+            document_number=document_number,
+            document_date=document_date,
+            line_items=line_items,
+        )
+        requires_review = extraction_confidence < 0.7 or self._count_missing_critical_fields(
+            vendor_name=vendor, document_number=document_number, document_date=document_date
+        ) > 0
 
         return {
             "vendor_name": vendor,
             "document_type": document_type,
             "document_number": document_number,
             "document_date": document_date,
+            "batch_number": batch_number,
             "line_items": line_items,
-            "source_text_preview": cleaned_text[:2000],
+            "source_text_preview": text[:2000],
             "mock_mode": True,
             "warnings": [],
             "ocr_used": ocr_used,
+            "extraction_confidence": extraction_confidence,
+            "requires_review": requires_review,
         }
 
     def _extract_text(self, path: Path) -> str:
@@ -71,6 +84,26 @@ class MockExtractionProvider(ExtractionProvider):
     def _normalize_text(self, text: str) -> str:
         lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()]
         return "\n".join(line for line in lines if line)
+
+    def _merge_text_sources(self, embedded_text: str, ocr_text: str) -> str:
+        if not embedded_text and not ocr_text:
+            return ""
+        if not embedded_text:
+            return ocr_text
+        if not ocr_text:
+            return embedded_text
+
+        merged_lines: list[str] = []
+        seen: set[str] = set()
+        for source_text in (embedded_text, ocr_text):
+            for line in source_text.splitlines():
+                normalized = re.sub(r"[^a-z0-9]+", "", line.lower())
+                if not normalized or normalized in seen:
+                    continue
+                seen.add(normalized)
+                merged_lines.append(line)
+
+        return "\n".join(merged_lines)
 
     def _pick_vendor(self, text: str, filename: str) -> str:
         candidates = [
@@ -90,15 +123,17 @@ class MockExtractionProvider(ExtractionProvider):
                 return line[:120]
         return "Unknown Vendor"
 
-    def _pick_document_type(self, text: str, filename: str) -> str:
+    def _pick_document_type(self, text: str, filename: str) -> tuple[str, float]:
         haystack = f"{text}\n{filename}".lower()
-        if "packing slip" in haystack or "packing" in haystack:
-            return "packing_slip"
+        if "packing slip" in haystack:
+            return "packing_slip", 0.95
         if "invoice" in haystack:
-            return "invoice"
+            return "invoice", 0.9
         if "receipt" in haystack:
-            return "receipt"
-        return "unknown"
+            return "receipt", 0.8
+        if "packing" in haystack:
+            return "packing_slip", 0.6
+        return "unknown", 0.2
 
     def _pick_document_number(self, text: str, fallback: str) -> str:
         patterns = [
@@ -246,6 +281,17 @@ class MockExtractionProvider(ExtractionProvider):
 
         return collected[:12]
 
+    def _pick_batch_number(self, text: str) -> str | None:
+        patterns = [
+            r"(?:batch|lot)\s*(?:#|no|number)?\s*[:\-]?\s*([A-Z0-9\-]{2,})",
+            r"\b([A-Z]{1,3}\d{2,6})\b",
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, text, re.IGNORECASE)
+            if match:
+                return match.group(1).upper()
+        return None
+
     def _looks_like_bad_description(self, raw_line: str) -> bool:
         normalized = raw_line.lower()
         if re.search(r"\b(pa|llc|vmd|tel|fax|p\.o\.|box|invoice|terms|date|ship|cust|dea)\b", normalized):
@@ -265,10 +311,153 @@ class MockExtractionProvider(ExtractionProvider):
         except ValueError:
             return None
 
+    def _count_missing_critical_fields(self, vendor_name: str | None, document_number: str | None, document_date: str | None) -> int:
+        missing = 0
+        if not vendor_name or vendor_name == "Unknown Vendor":
+            missing += 1
+        if not document_number or document_number.startswith("UNREAD-"):
+            missing += 1
+        if not document_date:
+            missing += 1
+        return missing
+
+    def _compute_extraction_confidence(
+        self,
+        type_confidence: float,
+        vendor_name: str | None,
+        document_number: str | None,
+        document_date: str | None,
+        line_items: list[dict],
+    ) -> float:
+        score = 0.0
+        score += max(0.0, min(type_confidence, 1.0)) * 0.35
+        if vendor_name and vendor_name != "Unknown Vendor":
+            score += 0.2
+        if document_number and not document_number.startswith("UNREAD-"):
+            score += 0.2
+        if document_date:
+            score += 0.15
+        if line_items:
+            score += 0.1
+        return round(min(score, 1.0), 3)
+
+
+class OpenAIExtractionProvider(ExtractionProvider):
+    def __init__(self, model: str = "gpt-4o-mini"):
+        self.model = model
+        self.fallback = MockExtractionProvider()
+
+    def extract(self, pdf_path: str) -> dict:
+        api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        if not api_key:
+            payload = self.fallback.extract(pdf_path)
+            payload["warnings"] = payload.get("warnings", []) + [
+                "OPENAI_API_KEY is not configured, fallback extraction used."
+            ]
+            return payload
+
+        path = Path(pdf_path)
+        embedded_text = self.fallback._normalize_text(self.fallback._extract_text(path))
+        ocr_text = self.fallback._normalize_text(WindowsOcrService().extract_text_from_pdf(pdf_path))
+        text = self.fallback._merge_text_sources(embedded_text, ocr_text)
+        ocr_used = bool(ocr_text)
+        if not text:
+            return self.fallback.extract(pdf_path)
+
+        input_prompt = (
+            "Extract structured JSON from this document text. "
+            "The text may contain both machine printed and handwritten values from the same page. "
+            "Use both sources, and prefer field-level confidence over guessing. "
+            "Classify document_type as invoice, packing_slip, receipt, or unknown. "
+            "Return only JSON keys: vendor_name, document_type, document_number, document_date, batch_number, "
+            "line_items, extraction_confidence, requires_review, warnings. "
+            "line_items must contain objects with description, quantity, unit_price, line_total.\n\n"
+            "document_date must be ISO format YYYY-MM-DD when present.\n"
+            "If data is uncertain, leave value as null and add a warning.\n\n"
+            f"Document text:\n{text[:12000]}"
+        )
+        request_body = json.dumps({"model": self.model, "input": input_prompt}).encode("utf-8")
+        request = urllib.request.Request(
+            "https://api.openai.com/v1/responses",
+            data=request_body,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+
+        try:
+            with urllib.request.urlopen(request, timeout=45) as response:
+                response_payload = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            fallback_payload = self.fallback.extract(pdf_path)
+            fallback_payload["warnings"] = fallback_payload.get("warnings", []) + [
+                "AI extraction failed, fallback extraction used."
+            ]
+            return fallback_payload
+
+        response_text = self._extract_response_text(response_payload)
+        try:
+            structured = json.loads(self._strip_code_fences(response_text))
+        except json.JSONDecodeError:
+            fallback_payload = self.fallback.extract(pdf_path)
+            fallback_payload["warnings"] = fallback_payload.get("warnings", []) + [
+                "AI response was not valid JSON, fallback extraction used."
+            ]
+            return fallback_payload
+
+        structured = self._coerce_payload(structured)
+        structured["mock_mode"] = False
+        structured["ocr_used"] = ocr_used
+        structured["source_text_preview"] = text[:2000]
+        return structured
+
+    def _extract_response_text(self, payload: dict) -> str:
+        for item in payload.get("output", []):
+            if item.get("type") != "message":
+                continue
+            for content in item.get("content", []):
+                if content.get("type") == "output_text":
+                    return content.get("text", "")
+        return ""
+
+    def _strip_code_fences(self, response_text: str) -> str:
+        cleaned = response_text.strip()
+        if not cleaned.startswith("```"):
+            return cleaned
+
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        return "\n".join(lines).strip()
+
+    def _coerce_payload(self, payload: dict) -> dict:
+        warnings = payload.get("warnings")
+        if not isinstance(warnings, list):
+            warnings = []
+        line_items = payload.get("line_items")
+        if not isinstance(line_items, list):
+            line_items = []
+
+        confidence = payload.get("extraction_confidence", 0.5)
+        try:
+            confidence = float(confidence)
+        except (TypeError, ValueError):
+            confidence = 0.5
+
+        payload["warnings"] = [str(item) for item in warnings]
+        payload["line_items"] = [item for item in line_items if isinstance(item, dict)]
+        payload["extraction_confidence"] = max(0.0, min(1.0, confidence))
+        payload["requires_review"] = bool(payload.get("requires_review", True))
+        return payload
 
 def provider_from_name(name: str) -> ExtractionProvider:
     providers = {
         "mock": MockExtractionProvider(),
+        "openai": OpenAIExtractionProvider(),
     }
     return providers.get(name, MockExtractionProvider())
 

@@ -2,7 +2,7 @@
 
 This project is a local MVP for receiving scanned shipment documents at a veterinary hospital. It watches an `Incoming` folder for new PDFs, moves them through a simple workflow, extracts structured draft data, and gives staff a lightweight review queue before manual entry into ezyVet.
 
-Phase 1 intentionally stops at the review queue. There is no ezyVet integration yet.
+The current MVP includes queue/review, Dropbox upload handoff, and a manual ezyVet checklist with CSV export.
 
 ## Architecture
 
@@ -16,9 +16,9 @@ The app uses a small, boring stack:
 
 Current extraction behavior:
 
-- If the PDF contains readable embedded text, the app will try to parse vendor, document metadata, and line items.
-- If the PDF is image-only, the app now shows a clear warning instead of inventing fake line items.
-- For image-only scans, the next real upgrade is adding an OCR provider or having the scanner export searchable PDFs.
+- The app combines embedded PDF text with local OCR output so it can use both printed and handwritten content from scans.
+- OCR runs multiple image preprocessing passes (contrast and threshold variants) to improve handwriting capture quality.
+- If no readable text is found after both sources, the app returns a warning instead of inventing line items.
 
 Core runtime flow:
 
@@ -27,15 +27,17 @@ Core runtime flow:
 3. The processor waits until the file size stops changing.
 4. A periodic folder sweep also checks `Incoming` for any PDFs that may have been added in bulk or missed by Windows file events.
 5. The file is moved to `Processing`.
-6. The configured extraction provider returns structured data.
-7. The app stores raw extraction JSON plus normalized fields in SQLite.
-8. The record appears in the review queue as `pending_review`.
-9. Staff reviews the lines and sets a final status:
+6. If the scanned PDF contains multiple pages, the app splits it into one-page PDFs and creates a record per page.
+7. The configured extraction provider returns structured data.
+8. The app stores raw extraction JSON plus normalized fields in SQLite.
+9. The record appears in the review queue as `pending_review`.
+10. Staff confirms/edits batch number, reviews lines, and sets a final status:
    - `ready_for_ezyvet_entry`
    - `needs_manager_review`
    - `incomplete`
-10. After final review, the PDF is moved into `Reviewed`.
-11. If processing fails, the PDF is moved into `Error`.
+11. After approval, the app renames the PDF and can upload it directly to Dropbox.
+12. For ezyVet, staff can export a clean CSV and follow the in-app checklist for manual upload.
+13. If processing fails, the PDF is moved into `Error`.
 
 ## Project Layout
 
@@ -81,10 +83,14 @@ Important variables:
 - `REVIEWED_FOLDER`: destination after human review
 - `ERROR_FOLDER`: destination for failures
 - `EXTRACTION_PROVIDER`: current value is `mock`
+- `OPENAI_API_KEY`: required if `EXTRACTION_PROVIDER=openai`
 - `WATCHER_ENABLED`: set to `false` if you only want the UI without background watching
 - `FILE_STABILITY_CHECK_INTERVAL`: seconds between file size checks
 - `FILE_STABILITY_REQUIRED_PASSES`: number of unchanged checks before processing starts
 - `WATCH_FOLDER_SCAN_INTERVAL`: seconds between background sweeps of the incoming folder for missed or bulk-added PDFs
+- `DROPBOX_ACCESS_TOKEN`: access token for direct Dropbox upload
+- `DROPBOX_UPLOAD_FOLDER`: target Dropbox folder (for example `/InventoryAutomation`)
+- `REVIEWER_NAME_DEFAULT`: fallback reviewer name used in the review form
 
 All relative paths are resolved from the project root, so the defaults work well for one local Windows machine.
 
@@ -176,6 +182,8 @@ Once the file is detected:
 
 Open the record, confirm the extracted lines, enter actual quantities, lot numbers, expiration dates, and discrepancy notes, then assign a final status.
 
+For feeder scans that arrive as one combined PDF, the app splits pages automatically and each page appears as its own queue item.
+
 ## Review UI
 
 The review page shows:
@@ -207,6 +215,23 @@ Typical statuses:
 - `incomplete`
 - `error`
 
+It also supports filtering by batch number to reconcile grouped receiving paperwork.
+
+## Dropbox Upload
+
+After a record is approved:
+
+- The app renames the PDF using date/vendor/type/doc-number/batch.
+- You can click **Upload to Dropbox** from the review page.
+- Upload status and Dropbox path are tracked on the record.
+
+## ezyVet Manual Export
+
+The app includes an **ezyVet Checklist** page that provides:
+
+- a downloadable CSV for records marked `ready_for_ezyvet_entry`
+- a step-by-step checklist to validate quantity, pricing, and balance during manual import
+
 ## Swapping In A Real Extraction API Later
 
 The extraction layer is isolated behind the `ExtractionProvider` interface in `app/services/extraction.py`.
@@ -221,7 +246,7 @@ To connect a real provider later:
    - `document_date`
    - `line_items`
 3. Register the provider in `provider_from_name`.
-4. Set `EXTRACTION_PROVIDER` in `.env`.
+4. Set `EXTRACTION_PROVIDER` in `.env` (`mock` or `openai`).
 
 The rest of the workflow does not need to change because the database and UI consume normalized fields plus the raw JSON payload.
 
@@ -229,5 +254,4 @@ The rest of the workflow does not need to change because the database and UI con
 
 - This MVP is designed for local use on one Windows machine.
 - It assumes the scanner software only saves PDFs into the watched folder.
-- It does not perform OCR itself.
-- The app now tries embedded PDF text first, then uses local Windows OCR for image-only scanned PDFs.
+- It runs local Windows OCR and merges OCR text with embedded PDF text for more robust extraction.

@@ -16,6 +16,8 @@
                         <option value="{{ status }}" {% if status_filter == status %}selected{% endif %}>{{ status }}</option>
                     {% endfor %}
                 </select>
+                <label for="batch">Batch</label>
+                <input id="batch" name="batch" type="text" value="{{ batch_filter }}" placeholder="Batch number">
                 <button type="submit">Apply</button>
             </form>
             <form method="post" action="{{ url_for('main.scan_incoming') }}">
@@ -57,6 +59,7 @@
                 <th>Document #</th>
                 <th>Date</th>
                 <th>Type</th>
+                <th>Batch</th>
                 <th>Status</th>
                 <th>Created</th>
             </tr>
@@ -70,12 +73,13 @@
                 <td>{{ record.document_number or "-" }}</td>
                 <td>{{ record.document_date or "-" }}</td>
                 <td>{{ record.document_type or "-" }}</td>
+                <td>{{ record.batch_number or "-" }}</td>
                 <td><span class="status-pill status-{{ record.status }}">{{ record.status }}</span></td>
                 <td>{{ record.created_at.strftime("%Y-%m-%d %H:%M") }}</td>
             </tr>
         {% else %}
             <tr>
-                <td colspan="8" class="empty-state">No records found yet. Drop a PDF into the Incoming folder to start.</td>
+                <td colspan="9" class="empty-state">No records found yet. Drop a PDF into the Incoming folder to start.</td>
             </tr>
         {% endfor %}
         </tbody>

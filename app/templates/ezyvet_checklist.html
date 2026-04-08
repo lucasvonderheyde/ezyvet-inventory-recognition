@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+
+{% block content %}
+<section class="stacked-detail">
+    <article class="card">
+        <div class="card-header">
+            <div>
+                <h2>ezyVet Manual Upload Checklist</h2>
+                <p>Use this after records are approved and Dropbox upload is complete.</p>
+            </div>
+            <a class="secondary-button" href="{{ url_for('main.export_ezyvet_csv') }}">Download CSV Export</a>
+        </div>
+        <div class="folder-stats">
+            <div class="stat-card"><strong>Ready for ezyVet</strong><span>{{ ready_count }}</span></div>
+            <div class="stat-card"><strong>Exported (manual)</strong><span>{{ exported_count }}</span></div>
+        </div>
+        <ol>
+            <li>Download the latest CSV export.</li>
+            <li>In ezyVet, open inventory import and upload the CSV.</li>
+            <li>Verify quantities, unit prices, and line totals match invoices.</li>
+            <li>Confirm all batch numbers and expiration details.</li>
+            <li>Complete balancing and final save in ezyVet.</li>
+        </ol>
+    </article>
+</section>
+{% endblock %}

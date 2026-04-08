@@ -1,8 +1,10 @@
 import shutil
 import time
+from datetime import datetime
 from pathlib import Path
 
 from flask import current_app
+from pypdf import PdfReader, PdfWriter
 
 from ..models import DocumentRecord, LineItem, db
 from .extraction import dump_raw_payload, provider_from_name
@@ -63,7 +65,21 @@ class DocumentProcessor:
             return None
 
         processing_path = self._move_file(path, current_app.config["PROCESSING_FOLDER"])
-        return self._create_record_and_extract(processing_path, original_filename=path.name)
+        split_paths = self._split_pdf_into_pages(processing_path)
+
+        created_records: list[DocumentRecord] = []
+        page_count = len(split_paths)
+        for page_index, page_path in enumerate(split_paths, start=1):
+            created_records.append(
+                self._create_record_and_extract(
+                    page_path,
+                    original_filename=path.name,
+                    source_scan_filename=processing_path.name,
+                    source_page_number=page_index,
+                    source_page_count=page_count,
+                )
+            )
+        return created_records[0] if created_records else None
 
     def process_existing_processing_pdf(self, processing_path: str) -> DocumentRecord | None:
         path = Path(processing_path)
@@ -72,13 +88,23 @@ class DocumentProcessor:
             return None
         return self._create_record_and_extract(path, original_filename=path.name)
 
-    def _create_record_and_extract(self, processing_path: Path, original_filename: str) -> DocumentRecord:
+    def _create_record_and_extract(
+        self,
+        processing_path: Path,
+        original_filename: str,
+        source_scan_filename: str | None = None,
+        source_page_number: int | None = None,
+        source_page_count: int | None = None,
+    ) -> DocumentRecord:
         record = DocumentRecord(
             original_filename=original_filename,
             stored_filename=processing_path.name,
             current_file_path=str(processing_path),
             status="processing",
             extraction_provider=current_app.config["EXTRACTION_PROVIDER"],
+            source_scan_filename=source_scan_filename or processing_path.name,
+            source_page_number=source_page_number,
+            source_page_count=source_page_count,
         )
         db.session.add(record)
         db.session.commit()
@@ -109,6 +135,14 @@ class DocumentProcessor:
         record.document_type = payload.get("document_type")
         record.document_number = payload.get("document_number")
         record.document_date = payload.get("document_date")
+        record.extraction_confidence = self.parse_optional_float(payload.get("extraction_confidence"))
+        record.requires_review = bool(payload.get("requires_review", False))
+        suggested_batch = payload.get("batch_number")
+        if suggested_batch:
+            record.batch_number = suggested_batch
+            record.batch_source = "ocr"
+        elif record.batch_source is None:
+            record.batch_source = "manual"
         record.raw_extraction_json = dump_raw_payload(payload)
         record.status = "pending_review"
 
@@ -144,6 +178,34 @@ class DocumentProcessor:
         destination_path = self._move_file(current_path, destination_root)
         record.current_file_path = str(destination_path)
         record.stored_filename = destination_path.name
+        if status in {"ready_for_ezyvet_entry", "needs_manager_review"} and not record.approved_at:
+            record.approved_at = datetime.utcnow()
+        db.session.commit()
+
+    def generate_renamed_filename(self, record: DocumentRecord) -> str:
+        date_part = record.document_date or datetime.utcnow().strftime("%Y-%m-%d")
+        vendor_part = (record.vendor_name or "unknown-vendor").strip().replace(" ", "_").lower()
+        type_part = (record.document_type or "unknown").strip().replace(" ", "_").lower()
+        number_part = (record.document_number or f"record-{record.id}").strip().replace(" ", "_")
+        batch_part = (record.batch_number or "batch-missing").strip().replace(" ", "_")
+        return f"{date_part}_{vendor_part}_{type_part}_{number_part}_{batch_part}.pdf"
+
+    def apply_approval_rename(self, record: DocumentRecord) -> None:
+        current_path = Path(record.current_file_path)
+        if not current_path.exists():
+            return
+
+        new_name = self.generate_renamed_filename(record)
+        destination_path = current_path.with_name(new_name)
+        counter = 1
+        while destination_path.exists():
+            destination_path = current_path.with_name(f"{destination_path.stem}_{counter}{destination_path.suffix}")
+            counter += 1
+
+        current_path.rename(destination_path)
+        record.rename_filename = destination_path.name
+        record.current_file_path = str(destination_path)
+        record.stored_filename = destination_path.name
         db.session.commit()
 
     def _move_file(self, source_path: Path, destination_root: str) -> Path:
@@ -166,3 +228,26 @@ class DocumentProcessor:
             return float(value)
         except (TypeError, ValueError):
             return None
+
+    def _split_pdf_into_pages(self, processing_path: Path) -> list[Path]:
+        try:
+            reader = PdfReader(str(processing_path))
+        except Exception:
+            current_app.logger.warning("Unable to read PDF for splitting: %s", processing_path)
+            return [processing_path]
+
+        if len(reader.pages) <= 1:
+            return [processing_path]
+
+        split_paths: list[Path] = []
+        for index, page in enumerate(reader.pages, start=1):
+            writer = PdfWriter()
+            writer.add_page(page)
+            split_path = processing_path.with_name(f"{processing_path.stem}_page_{index}.pdf")
+            with split_path.open("wb") as handle:
+                writer.write(handle)
+            split_paths.append(split_path)
+
+        processing_path.unlink(missing_ok=True)
+        current_app.logger.info("Split %s into %s pages", processing_path.name, len(split_paths))
+        return split_paths

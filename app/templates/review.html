@@ -16,9 +16,21 @@
             <div><dt>Document Type</dt><dd>{{ record.document_type or "-" }}</dd></div>
             <div><dt>Document Number</dt><dd>{{ record.document_number or "-" }}</dd></div>
             <div><dt>Date</dt><dd>{{ record.document_date or "-" }}</dd></div>
+            <div><dt>Batch Number</dt><dd>{{ record.batch_number or "-" }}</dd></div>
+            <div><dt>Review Required</dt><dd>{{ "Yes" if record.requires_review else "No" }}</dd></div>
+            <div><dt>Confidence</dt><dd>{{ "%.2f"|format(record.extraction_confidence) if record.extraction_confidence is not none else "-" }}</dd></div>
             <div><dt>Stored PDF</dt><dd><a href="{{ url_for('main.view_pdf', record_id=record.id) }}" target="_blank">Open PDF</a></dd></div>
             <div><dt>Extractor</dt><dd>{{ record.extraction_provider or "-" }}</dd></div>
             <div><dt>OCR Used</dt><dd>{{ "Yes" if extraction_payload.get("ocr_used") else "No" }}</dd></div>
+            <div><dt>Source Scan</dt><dd>{{ record.source_scan_filename or "-" }}</dd></div>
+            <div><dt>Source Page</dt><dd>
+                {% if record.source_page_number %}
+                    {{ record.source_page_number }} / {{ record.source_page_count or "?" }}
+                {% else %}
+                    -
+                {% endif %}
+            </dd></div>
+            <div><dt>Dropbox</dt><dd>{{ record.dropbox_status }}</dd></div>
         </dl>
 
         <details>
@@ -48,6 +60,16 @@
             </form>
         </div>
         <form method="post">
+            <div class="form-grid">
+                <label>
+                    Batch number (required before approval)
+                    <input type="text" name="batch_number" value="{{ record.batch_number or '' }}" required>
+                </label>
+                <label>
+                    Reviewed by
+                    <input type="text" name="reviewed_by" value="{{ record.reviewed_by or '' }}">
+                </label>
+            </div>
             <div class="line-stack">
                 {% for line in record.line_items %}
                     <section class="line-card">
@@ -107,10 +129,22 @@
             </div>
 
             <div class="button-row">
-                <button type="submit">Save review</button>
+                <button type="submit" name="action" value="save">Save Draft</button>
+                <button type="submit" name="action" value="approve">Approve</button>
                 <a class="secondary-button" href="{{ url_for('main.queue') }}">Back to queue</a>
             </div>
         </form>
+    </article>
+    <article class="card">
+        <div class="card-header">
+            <div>
+                <h2>Dropbox Upload</h2>
+                <p>Upload approved and renamed PDF to Dropbox.</p>
+            </div>
+            <form method="post" action="{{ url_for('main.upload_to_dropbox', record_id=record.id) }}">
+                <button type="submit">Upload to Dropbox</button>
+            </form>
+        </div>
     </article>
 </section>
 {% endblock %}
