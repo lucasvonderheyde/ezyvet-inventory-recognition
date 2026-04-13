@@ -137,26 +137,33 @@ class DocumentProcessor:
         record.document_date = payload.get("document_date")
         record.extraction_confidence = self.parse_optional_float(payload.get("extraction_confidence"))
         record.requires_review = bool(payload.get("requires_review", False))
-        suggested_batch = payload.get("batch_number")
-        if suggested_batch:
-            record.batch_number = suggested_batch
-            record.batch_source = "ocr"
-        elif record.batch_source is None:
-            record.batch_source = "manual"
         record.raw_extraction_json = dump_raw_payload(payload)
         record.status = "pending_review"
 
         LineItem.query.filter_by(document_id=record.id).delete()
 
         for index, line_data in enumerate(payload.get("line_items", []), start=1):
+            quantity = self.parse_optional_float(line_data.get("qty_shipped", line_data.get("quantity")))
+            qty_received = self.parse_optional_float(line_data.get("qty_received", line_data.get("quantity")))
+            units_per_package = self.parse_optional_float(line_data.get("units_per_package"))
+            package_price = self.parse_optional_float(line_data.get("package_price", line_data.get("unit_price")))
+            extended_price = self.parse_optional_float(line_data.get("extended_price", line_data.get("line_total")))
+            total_units_received = self.parse_optional_float(line_data.get("total_units_received"))
             line = LineItem(
                 document_id=record.id,
                 line_number=index,
                 description=line_data.get("description", f"Line {index}"),
-                extracted_quantity=self.parse_optional_float(line_data.get("quantity")),
-                extracted_unit_price=self.parse_optional_float(line_data.get("unit_price")),
-                extracted_line_total=self.parse_optional_float(line_data.get("line_total")),
-                actual_quantity_received=self.parse_optional_float(line_data.get("quantity")),
+                qty_shipped=quantity,
+                qty_received=qty_received,
+                units_per_package=units_per_package,
+                pack_type=line_data.get("pack_type"),
+                total_units_received=total_units_received,
+                package_price=package_price,
+                extended_price=extended_price,
+                extracted_quantity=quantity,
+                extracted_unit_price=package_price,
+                extracted_line_total=extended_price,
+                actual_quantity_received=qty_received,
             )
             db.session.add(line)
 
@@ -187,8 +194,7 @@ class DocumentProcessor:
         vendor_part = (record.vendor_name or "unknown-vendor").strip().replace(" ", "_").lower()
         type_part = (record.document_type or "unknown").strip().replace(" ", "_").lower()
         number_part = (record.document_number or f"record-{record.id}").strip().replace(" ", "_")
-        batch_part = (record.batch_number or "batch-missing").strip().replace(" ", "_")
-        return f"{date_part}_{vendor_part}_{type_part}_{number_part}_{batch_part}.pdf"
+        return f"{date_part}_{vendor_part}_{type_part}_{number_part}.pdf"
 
     def apply_approval_rename(self, record: DocumentRecord) -> None:
         current_path = Path(record.current_file_path)

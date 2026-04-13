@@ -15,8 +15,7 @@
             <div><dt>Vendor</dt><dd>{{ record.vendor_name or "-" }}</dd></div>
             <div><dt>Document Type</dt><dd>{{ record.document_type or "-" }}</dd></div>
             <div><dt>Document Number</dt><dd>{{ record.document_number or "-" }}</dd></div>
-            <div><dt>Date</dt><dd>{{ record.document_date or "-" }}</dd></div>
-            <div><dt>Batch Number</dt><dd>{{ record.batch_number or "-" }}</dd></div>
+            <div><dt>Date</dt><dd>{{ display_date(record.document_date) or "-" }}</dd></div>
             <div><dt>Review Required</dt><dd>{{ "Yes" if record.requires_review else "No" }}</dd></div>
             <div><dt>Confidence</dt><dd>{{ "%.2f"|format(record.extraction_confidence) if record.extraction_confidence is not none else "-" }}</dd></div>
             <div><dt>Stored PDF</dt><dd><a href="{{ url_for('main.view_pdf', record_id=record.id) }}" target="_blank">Open PDF</a></dd></div>
@@ -53,7 +52,7 @@
         <div class="card-header">
             <div>
                 <h2>Review</h2>
-                <p>Confirm each extracted line and fill in receiving details.</p>
+                <p>Correct any extracted values that are wrong and fill in receiving details manually.</p>
             </div>
             <form method="post" action="{{ url_for('main.reprocess_record', record_id=record.id) }}">
                 <button type="submit">Re-run Extraction</button>
@@ -62,56 +61,87 @@
         <form method="post">
             <div class="form-grid">
                 <label>
-                    Batch number (required before approval)
-                    <input type="text" name="batch_number" value="{{ record.batch_number or '' }}" required>
+                    Vendor
+                    <input type="text" name="vendor_name" value="{{ record.vendor_name or '' }}">
+                </label>
+                <label>
+                    Document type
+                    <input type="text" name="document_type" value="{{ record.document_type or '' }}">
+                </label>
+                <label>
+                    Document number
+                    <input type="text" name="document_number" value="{{ record.document_number or '' }}">
+                </label>
+                <label>
+                    Document date
+                    <input type="text" name="document_date" placeholder="MM/DD/YYYY" value="{{ display_date(record.document_date) }}">
                 </label>
                 <label>
                     Reviewed by
                     <input type="text" name="reviewed_by" value="{{ record.reviewed_by or '' }}">
                 </label>
             </div>
-            <div class="line-stack">
-                {% for line in record.line_items %}
-                    <section class="line-card">
-                        <div class="line-heading">
-                            <div class="line-id">Line {{ line.line_number }}</div>
-                            <h3>{{ line.description }}</h3>
-                        </div>
-
-                        <div class="line-summary">
-                            <span>Extracted Qty: {{ line.extracted_quantity if line.extracted_quantity is not none else "-" }}</span>
-                            <span>Unit Price: {{ "$%.2f"|format(line.extracted_unit_price) if line.extracted_unit_price is not none else "-" }}</span>
-                            <span>Line Total: {{ "$%.2f"|format(line.extracted_line_total) if line.extracted_line_total is not none else "-" }}</span>
-                        </div>
-
-                        <div class="checkbox-row">
-                            <label><input type="checkbox" name="confirmed_correct_{{ line.id }}" {% if line.confirmed_correct %}checked{% endif %}> Extraction looks correct</label>
-                            <label><input type="checkbox" name="item_present_{{ line.id }}" {% if line.item_present %}checked{% endif %}> Item was present</label>
-                        </div>
-
-                        <div class="form-grid">
-                            <label>
-                                Actual quantity received
-                                <input type="number" step="0.01" name="actual_quantity_received_{{ line.id }}" value="{{ line.actual_quantity_received if line.actual_quantity_received is not none else '' }}">
-                            </label>
-                            <label>
-                                Batch / lot number
-                                <input type="text" name="lot_number_{{ line.id }}" value="{{ line.lot_number or '' }}">
-                            </label>
-                            <label>
-                                Expiration date
-                                <input type="text" name="expiration_date_{{ line.id }}" placeholder="YYYY-MM-DD" value="{{ line.expiration_date or '' }}">
-                            </label>
-                            <label class="full-width">
-                                Discrepancy notes
-                                <textarea name="discrepancy_notes_{{ line.id }}" rows="2">{{ line.discrepancy_notes or '' }}</textarea>
-                            </label>
-                        </div>
-                    </section>
-                {% else %}
-                    <p class="empty-state-block">No extracted line items were found for this PDF yet.</p>
-                {% endfor %}
+            <div class="line-table-toolbar">
+                <p class="line-table-help">Each item stays on one editable row so staff can scan and correct shipments quickly.</p>
+                <button type="submit" name="action" value="add_line" class="secondary-button">Add line item</button>
             </div>
+
+            {% if record.line_items %}
+            <div class="line-table-shell">
+                <table class="line-review-table">
+                    <thead>
+                        <tr>
+                            <th class="col-line">#</th>
+                            <th class="col-description">Item description</th>
+                            <th class="col-num">Shpd</th>
+                            <th class="col-num">Rec</th>
+                            <th class="col-num">Units/Pack</th>
+                            <th class="col-pack">Pack</th>
+                            <th class="col-num">Total Units</th>
+                            <th class="col-price">Pack Price</th>
+                            <th class="col-price">Ext Price</th>
+                            <th class="col-lot">Lot</th>
+                            <th class="col-exp">Exp</th>
+                            <th class="col-note">Note</th>
+                            <th class="col-flag">OK</th>
+                            <th class="col-flag">Present</th>
+                            <th class="col-action">Del</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for line in record.line_items %}
+                        {% set qty_shipped_value = line.qty_shipped if line.qty_shipped is not none else line.extracted_quantity %}
+                        {% set qty_received_value = line.qty_received if line.qty_received is not none else line.actual_quantity_received %}
+                        {% set units_per_package_value = line.units_per_package if line.units_per_package is not none else '' %}
+                        {% set package_price_value = line.package_price if line.package_price is not none else line.extracted_unit_price %}
+                        {% set extended_price_value = line.extended_price if line.extended_price is not none else line.extracted_line_total %}
+                        {% set total_units_value = line.total_units_received if line.total_units_received is not none else '' %}
+                        <tr class="line-review-row" data-line-id="{{ line.id }}">
+                            <td class="line-index-cell">{{ line.line_number }}</td>
+                            <td><input type="text" name="description_{{ line.id }}" value="{{ line.description }}" class="line-input text-input description-input"></td>
+                            <td><input type="number" step="0.01" name="qty_shipped_{{ line.id }}" value="{{ qty_shipped_value if qty_shipped_value is not none else '' }}" class="line-input num-input" data-role="qty-shipped"></td>
+                            <td><input type="number" step="0.01" name="qty_received_{{ line.id }}" value="{{ qty_received_value if qty_received_value is not none else '' }}" class="line-input num-input" data-role="qty-received"></td>
+                            <td><input type="number" step="0.01" name="units_per_package_{{ line.id }}" value="{{ units_per_package_value }}" class="line-input num-input" data-role="units-per-package"></td>
+                            <td><input type="text" name="pack_type_{{ line.id }}" value="{{ line.pack_type or '' }}" class="line-input text-input pack-input"></td>
+                            <td><input type="number" step="0.01" name="total_units_received_{{ line.id }}" value="{{ total_units_value }}" class="line-input num-input total-input" data-role="total-units" readonly></td>
+                            <td><input type="number" step="0.01" name="package_price_{{ line.id }}" value="{{ package_price_value if package_price_value is not none else '' }}" class="line-input num-input" data-role="package-price"></td>
+                            <td><input type="number" step="0.01" name="extended_price_{{ line.id }}" value="{{ extended_price_value if extended_price_value is not none else '' }}" class="line-input num-input" data-role="extended-price"></td>
+                            <td><input type="text" name="lot_number_{{ line.id }}" value="{{ line.lot_number or '' }}" class="line-input text-input"></td>
+                            <td><input type="text" name="expiration_date_{{ line.id }}" placeholder="MM/DD/YYYY" value="{{ display_date(line.expiration_date) }}" class="line-input text-input exp-input"></td>
+                            <td><input type="text" name="discrepancy_notes_{{ line.id }}" value="{{ line.discrepancy_notes or '' }}" class="line-input text-input note-input"></td>
+                            <td class="checkbox-cell"><input type="checkbox" name="confirmed_correct_{{ line.id }}" {% if line.confirmed_correct %}checked{% endif %}></td>
+                            <td class="checkbox-cell"><input type="checkbox" name="item_present_{{ line.id }}" {% if line.item_present %}checked{% endif %}></td>
+                            <td class="action-cell tight-action-cell">
+                                <button type="submit" name="action" value="delete_line_{{ line.id }}" class="danger-button row-delete-button" onclick="return confirm('Delete this line item?');">X</button>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+                <p class="empty-state-block">No extracted line items were found for this PDF yet.</p>
+            {% endif %}
 
             <div class="review-footer">
                 <label>
@@ -147,4 +177,80 @@
         </div>
     </article>
 </section>
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+    const reviewRows = document.querySelectorAll(".line-review-row");
+
+    const parseValue = (value) => {
+        if (value === null || value === undefined || value === "") {
+            return null;
+        }
+        const parsed = Number.parseFloat(value);
+        return Number.isFinite(parsed) ? parsed : null;
+    };
+
+    const formatNumber = (value) => {
+        if (value === null || value === undefined || Number.isNaN(value)) {
+            return "";
+        }
+        return value.toFixed(2).replace(/\.00$/, "").replace(/(\.\d*[1-9])0$/, "$1");
+    };
+
+    const recalculateRow = (row) => {
+        const qtyShippedInput = row.querySelector('[data-role="qty-shipped"]');
+        const qtyReceivedInput = row.querySelector('[data-role="qty-received"]');
+        const unitsPerPackageInput = row.querySelector('[data-role="units-per-package"]');
+        const totalUnitsInput = row.querySelector('[data-role="total-units"]');
+        const packagePriceInput = row.querySelector('[data-role="package-price"]');
+        const extendedPriceInput = row.querySelector('[data-role="extended-price"]');
+
+        const qtyShipped = parseValue(qtyShippedInput.value);
+        const qtyReceived = parseValue(qtyReceivedInput.value);
+        const unitsPerPackage = parseValue(unitsPerPackageInput.value);
+        const packagePrice = parseValue(packagePriceInput.value);
+
+        const totalUnits = qtyReceived !== null && unitsPerPackage !== null ? qtyReceived * unitsPerPackage : null;
+        const nextTotalUnits = formatNumber(totalUnits);
+        totalUnitsInput.value = nextTotalUnits;
+
+        const autoExtended = qtyShipped !== null && packagePrice !== null ? qtyShipped * packagePrice : null;
+        const nextExtended = formatNumber(autoExtended);
+        const manualOverride = extendedPriceInput.dataset.manualOverride === "true";
+
+        if (!manualOverride || extendedPriceInput.value.trim() === "" || extendedPriceInput.value === extendedPriceInput.dataset.autoValue) {
+            extendedPriceInput.value = nextExtended;
+            extendedPriceInput.dataset.manualOverride = "false";
+        }
+
+        extendedPriceInput.dataset.autoValue = nextExtended;
+    };
+
+    reviewRows.forEach((row) => {
+        const extendedPriceInput = row.querySelector('[data-role="extended-price"]');
+        const initialQtyShipped = parseValue(row.querySelector('[data-role="qty-shipped"]').value);
+        const initialPackagePrice = parseValue(row.querySelector('[data-role="package-price"]').value);
+        const initialAutoExtended = initialQtyShipped !== null && initialPackagePrice !== null
+            ? formatNumber(initialQtyShipped * initialPackagePrice)
+            : "";
+        extendedPriceInput.dataset.autoValue = initialAutoExtended;
+        extendedPriceInput.dataset.manualOverride = extendedPriceInput.value.trim() !== "" && extendedPriceInput.value !== initialAutoExtended
+            ? "true"
+            : "false";
+        recalculateRow(row);
+
+        row.querySelectorAll('[data-role="qty-shipped"], [data-role="qty-received"], [data-role="units-per-package"], [data-role="package-price"]').forEach((input) => {
+            input.addEventListener("input", () => recalculateRow(row));
+        });
+
+        extendedPriceInput.addEventListener("input", () => {
+            const autoValue = extendedPriceInput.dataset.autoValue || "";
+            if (extendedPriceInput.value.trim() === "" || extendedPriceInput.value === autoValue) {
+                extendedPriceInput.dataset.manualOverride = "false";
+            } else {
+                extendedPriceInput.dataset.manualOverride = "true";
+            }
+        });
+    });
+});
+</script>
 {% endblock %}

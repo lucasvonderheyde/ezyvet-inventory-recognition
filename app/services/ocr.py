@@ -3,7 +3,7 @@ from io import BytesIO
 from pathlib import Path
 
 import pypdfium2 as pdfium
-from PIL import ImageOps
+from PIL import ImageFilter, ImageOps
 from winrt.windows.graphics.imaging import BitmapDecoder
 from winrt.windows.media.ocr import OcrEngine
 from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
@@ -30,7 +30,7 @@ class WindowsOcrService:
     async def _extract_page_text(self, engine: OcrEngine, page) -> str:
         best_lines: list[str] = []
         best_score = 0
-        render_scales = (2.2, 2.8, 3.2)
+        render_scales = (2.4, 3.0, 3.6)
 
         for scale in render_scales:
             rendered = page.render(scale=scale)
@@ -67,5 +67,7 @@ class WindowsOcrService:
     def _build_image_variants(self, pil_image) -> list:
         grayscale = ImageOps.grayscale(pil_image)
         high_contrast = ImageOps.autocontrast(grayscale)
-        thresholded = high_contrast.point(lambda pixel: 255 if pixel > 165 else 0)
-        return [pil_image, high_contrast, thresholded]
+        sharpened = high_contrast.filter(ImageFilter.SHARPEN)
+        thresholded = high_contrast.point(lambda pixel: 255 if pixel > 170 else 0)
+        denoised = thresholded.filter(ImageFilter.MedianFilter(size=3))
+        return [pil_image, high_contrast, sharpened, thresholded, denoised]

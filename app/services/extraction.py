@@ -19,6 +19,36 @@ class ExtractionProvider(ABC):
 
 
 class MockExtractionProvider(ExtractionProvider):
+    PACK_TYPE_ALIASES = {
+        "tab": "tablets",
+        "tabs": "tablets",
+        "tablet": "tablets",
+        "tablets": "tablets",
+        "cap": "capsules",
+        "caps": "capsules",
+        "capsule": "capsules",
+        "capsules": "capsules",
+        "chew": "chews",
+        "chews": "chews",
+        "ml": "mL",
+        "l": "L",
+        "dose": "doses",
+        "doses": "doses",
+        "vial": "vials",
+        "vials": "vials",
+        "bottle": "bottles",
+        "bottles": "bottles",
+        "syringe": "syringes",
+        "syringes": "syringes",
+        "tube": "tubes",
+        "tubes": "tubes",
+        "pack": "packs",
+        "packs": "packs",
+        "ea": "each",
+        "each": "each",
+        "ct": "count",
+    }
+
     def extract(self, pdf_path: str) -> dict:
         path = Path(pdf_path)
         embedded_text = self._normalize_text(self._extract_text(path))
@@ -46,7 +76,6 @@ class MockExtractionProvider(ExtractionProvider):
         document_type, type_confidence = self._pick_document_type(text, filename)
         document_number = self._pick_document_number(text, path.stem)
         document_date = self._pick_date(text)
-        batch_number = self._pick_batch_number(text)
         line_items = self._build_line_items(text)
         extraction_confidence = self._compute_extraction_confidence(
             type_confidence=type_confidence,
@@ -64,7 +93,6 @@ class MockExtractionProvider(ExtractionProvider):
             "document_type": document_type,
             "document_number": document_number,
             "document_date": document_date,
-            "batch_number": batch_number,
             "line_items": line_items,
             "source_text_preview": text[:2000],
             "mock_mode": True,
@@ -112,6 +140,13 @@ class MockExtractionProvider(ExtractionProvider):
             "Patterson Veterinary",
             "Midmark",
             "VetSource",
+            "Zoetis",
+            "Elanco",
+            "Boehringer Ingelheim",
+            "Merck Animal Health",
+            "Dechra",
+            "Virbac",
+            "Nutramax",
         ]
         haystack = f"{text} {filename}".lower()
         for candidate in candidates:
@@ -220,37 +255,33 @@ class MockExtractionProvider(ExtractionProvider):
         if self._looks_like_bad_description(raw_line):
             return None
 
-        money_values = re.findall(r"\$?\d+(?:,\d{3})*(?:\.\d{2})?", raw_line)
-        if len(money_values) < 2:
+        money_matches = list(re.finditer(r"\$?\d+(?:,\d{3})*(?:\.\d{2})?", raw_line))
+        if not money_matches:
             return None
 
-        qty_match = re.search(r"\b(\d+(?:\.\d+)?)\b", raw_line)
-        if not qty_match:
-            return None
-
-        numeric_tail = [self._to_float(value) for value in money_values[-3:]]
+        pre_price_text = raw_line[: money_matches[0].start()].strip(" -:")
+        numeric_tail = [self._to_float(match.group(0)) for match in money_matches[-3:]]
         numeric_tail = [value for value in numeric_tail if value is not None]
-        if len(numeric_tail) < 2:
-            return None
-
-        quantity = self._to_float(qty_match.group(1))
-        if quantity is None:
-            return None
-
-        unit_price = numeric_tail[-2] if len(numeric_tail) >= 2 else None
-        line_total = numeric_tail[-1]
-        if unit_price is None:
-            return None
-
-        description = raw_line[: qty_match.start()].strip(" -:")
+        qty_shipped = self._extract_qty_shipped(pre_price_text)
+        units_per_package, pack_type = self._extract_units_and_pack_type(pre_price_text)
+        package_price = numeric_tail[-2] if len(numeric_tail) >= 2 else numeric_tail[-1]
+        extended_price = numeric_tail[-1] if numeric_tail else None
+        description = self._clean_description(pre_price_text, qty_shipped, units_per_package, pack_type)
         if len(description) < 3:
             return None
 
         return {
             "description": description,
-            "quantity": quantity,
-            "unit_price": unit_price,
-            "line_total": line_total,
+            "qty_shipped": qty_shipped,
+            "qty_received": qty_shipped,
+            "units_per_package": units_per_package,
+            "pack_type": pack_type,
+            "total_units_received": self._product(qty_shipped, units_per_package),
+            "package_price": package_price,
+            "extended_price": extended_price,
+            "quantity": qty_shipped,
+            "unit_price": package_price,
+            "line_total": extended_price,
         }
 
     def _fallback_description_lines(self, text_lines: list[str]) -> list[dict]:
@@ -273,6 +304,13 @@ class MockExtractionProvider(ExtractionProvider):
             collected.append(
                 {
                     "description": raw_line.strip(),
+                    "qty_shipped": None,
+                    "qty_received": None,
+                    "units_per_package": None,
+                    "pack_type": None,
+                    "total_units_received": None,
+                    "package_price": None,
+                    "extended_price": None,
                     "quantity": None,
                     "unit_price": None,
                     "line_total": None,
@@ -280,17 +318,6 @@ class MockExtractionProvider(ExtractionProvider):
             )
 
         return collected[:12]
-
-    def _pick_batch_number(self, text: str) -> str | None:
-        patterns = [
-            r"(?:batch|lot)\s*(?:#|no|number)?\s*[:\-]?\s*([A-Z0-9\-]{2,})",
-            r"\b([A-Z]{1,3}\d{2,6})\b",
-        ]
-        for pattern in patterns:
-            match = re.search(pattern, text, re.IGNORECASE)
-            if match:
-                return match.group(1).upper()
-        return None
 
     def _looks_like_bad_description(self, raw_line: str) -> bool:
         normalized = raw_line.lower()
@@ -303,6 +330,70 @@ class MockExtractionProvider(ExtractionProvider):
         if "(" in raw_line and ")" in raw_line:
             return True
         return False
+
+    def _extract_qty_shipped(self, text: str) -> float | None:
+        working = re.sub(r"^[A-Z0-9-]{4,}\s+", "", text).strip()
+        anchored = re.match(r"^(\d+(?:\.\d+)?)\b", working)
+        if anchored:
+            return self._to_float(anchored.group(1))
+
+        matches = re.findall(r"\b\d+(?:\.\d+)?\b", working)
+        for token in matches:
+            value = self._to_float(token)
+            if value is not None and value < 1000:
+                return value
+        return None
+
+    def _extract_units_and_pack_type(self, text: str) -> tuple[float | None, str | None]:
+        patterns = [
+            r"\b(\d+(?:\.\d+)?)\s*(tablets?|tabs?|capsules?|caps?|chews?|mL|ml|doses?|vials?|bottles?|syringes?|tubes?|packs?|ea|each|ct)\b",
+            r"\b(\d+(?:\.\d+)?)\s*[-/]\s*(tablets?|tabs?|capsules?|caps?|chews?|mL|ml|doses?|vials?|bottles?|syringes?|tubes?|packs?|ea|each|ct)\b",
+            r"\bx\s*(\d+(?:\.\d+)?)\s*(tablets?|tabs?|capsules?|caps?|chews?|mL|ml|doses?|vials?|bottles?|syringes?|tubes?|packs?|ea|each|ct)\b",
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, text, re.IGNORECASE)
+            if not match:
+                continue
+            units = self._to_float(match.group(1))
+            pack_type = self._normalize_pack_type(match.group(2))
+            if units is not None:
+                return units, pack_type
+        return None, None
+
+    def _normalize_pack_type(self, value: str | None) -> str | None:
+        if not value:
+            return None
+        return self.PACK_TYPE_ALIASES.get(value.lower(), value)
+
+    def _clean_description(
+        self,
+        text: str,
+        qty_shipped: float | None,
+        units_per_package: float | None,
+        pack_type: str | None,
+    ) -> str:
+        cleaned = re.sub(r"^[A-Z0-9-]{4,}\s+", "", text).strip()
+        if qty_shipped is not None:
+            cleaned = re.sub(rf"^\s*{self._number_pattern(qty_shipped)}\b", "", cleaned).strip(" -:")
+        if units_per_package is not None and pack_type:
+            cleaned = re.sub(
+                rf"\b{self._number_pattern(units_per_package)}\s*[-/]?\s*{re.escape(pack_type)}\b",
+                "",
+                cleaned,
+                flags=re.IGNORECASE,
+            ).strip(" -:")
+        cleaned = re.sub(r"\s{2,}", " ", cleaned)
+        return cleaned or text.strip()
+
+    def _number_pattern(self, value: float) -> str:
+        if value.is_integer():
+            return str(int(value))
+        return re.escape(str(value))
+
+    def _product(self, left: float | None, right: float | None) -> float | None:
+        if left is None or right is None:
+            return None
+        return round(left * right, 2)
 
     def _to_float(self, value: str) -> float | None:
         cleaned = value.replace("$", "").replace(",", "").strip()
@@ -369,9 +460,13 @@ class OpenAIExtractionProvider(ExtractionProvider):
             "The text may contain both machine printed and handwritten values from the same page. "
             "Use both sources, and prefer field-level confidence over guessing. "
             "Classify document_type as invoice, packing_slip, receipt, or unknown. "
-            "Return only JSON keys: vendor_name, document_type, document_number, document_date, batch_number, "
+            "Return only JSON keys: vendor_name, document_type, document_number, document_date, "
             "line_items, extraction_confidence, requires_review, warnings. "
-            "line_items must contain objects with description, quantity, unit_price, line_total.\n\n"
+            "line_items must contain objects with description, qty_shipped, qty_received, units_per_package, "
+            "pack_type, total_units_received, package_price, extended_price, quantity, unit_price, line_total.\n\n"
+            "Use qty_shipped for containers shipped, qty_received for containers received when visible, "
+            "units_per_package for internal units per container, pack_type for units like tablets or mL, "
+            "package_price for per-container price, and extended_price for the line extension.\n"
             "document_date must be ISO format YYYY-MM-DD when present.\n"
             "If data is uncertain, leave value as null and add a warning.\n\n"
             f"Document text:\n{text[:12000]}"
@@ -449,7 +544,26 @@ class OpenAIExtractionProvider(ExtractionProvider):
             confidence = 0.5
 
         payload["warnings"] = [str(item) for item in warnings]
-        payload["line_items"] = [item for item in line_items if isinstance(item, dict)]
+        normalized_line_items = []
+        for item in line_items:
+            if not isinstance(item, dict):
+                continue
+            normalized_line_items.append(
+                {
+                    "description": item.get("description"),
+                    "qty_shipped": item.get("qty_shipped", item.get("quantity")),
+                    "qty_received": item.get("qty_received", item.get("quantity")),
+                    "units_per_package": item.get("units_per_package"),
+                    "pack_type": item.get("pack_type"),
+                    "total_units_received": item.get("total_units_received"),
+                    "package_price": item.get("package_price", item.get("unit_price")),
+                    "extended_price": item.get("extended_price", item.get("line_total")),
+                    "quantity": item.get("quantity", item.get("qty_shipped")),
+                    "unit_price": item.get("unit_price", item.get("package_price")),
+                    "line_total": item.get("line_total", item.get("extended_price")),
+                }
+            )
+        payload["line_items"] = normalized_line_items
         payload["extraction_confidence"] = max(0.0, min(1.0, confidence))
         payload["requires_review"] = bool(payload.get("requires_review", True))
         return payload

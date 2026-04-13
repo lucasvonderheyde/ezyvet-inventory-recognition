@@ -16,8 +16,6 @@
                         <option value="{{ status }}" {% if status_filter == status %}selected{% endif %}>{{ status }}</option>
                     {% endfor %}
                 </select>
-                <label for="batch">Batch</label>
-                <input id="batch" name="batch" type="text" value="{{ batch_filter }}" placeholder="Batch number">
                 <button type="submit">Apply</button>
             </form>
             <form method="post" action="{{ url_for('main.scan_incoming') }}">
@@ -25,6 +23,9 @@
             </form>
             <form method="post" action="{{ url_for('main.recover_processing') }}">
                 <button type="submit">Recover Processing Files</button>
+            </form>
+            <form method="post" action="{{ url_for('main.clear_queue') }}" onsubmit="return confirm('Clear all queue records and workflow PDFs for a fresh batch?');">
+                <button type="submit" class="danger-button">Clear Queue</button>
             </form>
         </div>
     </div>
@@ -59,23 +60,42 @@
                 <th>Document #</th>
                 <th>Date</th>
                 <th>Type</th>
-                <th>Batch</th>
                 <th>Status</th>
                 <th>Created</th>
+                <th>Actions</th>
             </tr>
         </thead>
         <tbody>
         {% for record in records %}
-            <tr>
+            <tr class="queue-edit-row" data-record-id="{{ record.id }}" data-save-url="{{ url_for('main.quick_edit_record', record_id=record.id) }}">
                 <td><a href="{{ url_for('main.review_record', record_id=record.id) }}">{{ record.id }}</a></td>
                 <td>{{ record.original_filename }}</td>
-                <td>{{ record.vendor_name or "-" }}</td>
-                <td>{{ record.document_number or "-" }}</td>
-                <td>{{ record.document_date or "-" }}</td>
-                <td>{{ record.document_type or "-" }}</td>
-                <td>{{ record.batch_number or "-" }}</td>
+                <td>
+                    <input type="text" name="vendor_name" value="{{ record.vendor_name or '' }}" class="queue-inline-input" data-original="{{ record.vendor_name or '' }}" disabled>
+                </td>
+                <td>
+                    <input type="text" name="document_number" value="{{ record.document_number or '' }}" class="queue-inline-input" data-original="{{ record.document_number or '' }}" disabled>
+                </td>
+                <td>
+                    <input type="text" name="document_date" value="{{ display_date(record.document_date) }}" placeholder="MM/DD/YYYY" class="queue-inline-input" data-original="{{ display_date(record.document_date) }}" disabled>
+                </td>
+                <td>
+                    <input type="text" name="document_type" value="{{ record.document_type or '' }}" class="queue-inline-input" data-original="{{ record.document_type or '' }}" disabled>
+                </td>
                 <td><span class="status-pill status-{{ record.status }}">{{ record.status }}</span></td>
                 <td>{{ record.created_at.strftime("%Y-%m-%d %H:%M") }}</td>
+                <td class="action-cell">
+                    <a href="{{ url_for('main.review_record', record_id=record.id) }}">Open</a>
+                    <button
+                        type="button"
+                        class="toggle-edit-button"
+                        data-target="record-{{ record.id }}"
+                        aria-expanded="false"
+                    >
+                        Unlock Edit
+                    </button>
+                    <span class="save-indicator" id="save-indicator-{{ record.id }}"></span>
+                </td>
             </tr>
         {% else %}
             <tr>
@@ -85,4 +105,73 @@
         </tbody>
     </table>
 </section>
+
+<script>
+document.addEventListener("DOMContentLoaded", function () {
+    document.querySelectorAll(".toggle-edit-button").forEach(function (button) {
+        button.addEventListener("click", function () {
+            const rowToken = button.getAttribute("data-target");
+            const row = document.querySelector('.queue-edit-row[data-record-id="' + rowToken.replace('record-', '') + '"]');
+            if (!row) {
+                return;
+            }
+            const inputs = row.querySelectorAll(".queue-inline-input");
+            const isLocked = inputs.length > 0 && inputs[0].disabled;
+            if (isLocked) {
+                inputs.forEach(function (input) { input.disabled = false; });
+                button.textContent = "Lock Edit";
+                button.setAttribute("aria-expanded", "true");
+            } else {
+                inputs.forEach(function (input) { input.disabled = true; });
+                button.textContent = "Unlock Edit";
+                button.setAttribute("aria-expanded", "false");
+            }
+        });
+    });
+
+    document.querySelectorAll(".queue-inline-input").forEach(function (input) {
+        input.addEventListener("change", function () {
+            input.dataset.dirty = input.value !== (input.dataset.original || "") ? "true" : "false";
+        });
+
+        input.addEventListener("blur", function () {
+            if (input.disabled || input.dataset.dirty !== "true") {
+                return;
+            }
+
+            const row = input.closest(".queue-edit-row");
+            const recordId = row.dataset.recordId;
+            const indicator = document.getElementById("save-indicator-" + recordId);
+            const formData = new FormData();
+            row.querySelectorAll(".queue-inline-input").forEach(function (field) {
+                formData.append(field.name, field.value);
+            });
+            indicator.textContent = "Saving...";
+
+            fetch(row.dataset.saveUrl, {
+                method: "POST",
+                body: formData,
+                headers: {
+                    "X-Requested-With": "XMLHttpRequest"
+                }
+            })
+            .then(function (response) { return response.json(); })
+            .then(function (payload) {
+                if (!payload.ok) {
+                    throw new Error("Save failed");
+                }
+                row.querySelectorAll(".queue-inline-input").forEach(function (field) {
+                    field.dataset.original = field.value;
+                    field.dataset.dirty = "false";
+                });
+                indicator.textContent = "Saved";
+                setTimeout(function () { indicator.textContent = ""; }, 1500);
+            })
+            .catch(function () {
+                indicator.textContent = "Save failed";
+            });
+        });
+    });
+});
+</script>
 {% endblock %}
